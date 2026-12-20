@@ -14,7 +14,8 @@ RUN uv sync --frozen --no-dev --extra server
 
 COPY models ./models
 
-RUN useradd --create-home appuser
+# /data holds the monitoring score log (a Docker volume, see compose.yaml).
+RUN useradd --create-home appuser && mkdir /data && chown appuser /data
 USER appuser
 
 ENV PATH="/app/.venv/bin:$PATH" MODEL_DIR=/app/models PORT=8000

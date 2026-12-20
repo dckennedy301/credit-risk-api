@@ -1,19 +1,46 @@
-# Runs the scoring API on this PC. Tailscale Funnel publishes 127.0.0.1:8000 to the internet.
+# Runs the scoring API and the daily monitoring job on this PC.
+# Tailscale Funnel publishes 127.0.0.1:8000 to the internet.
+x-hardening: &hardening
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  restart: unless-stopped          # comes back after a reboot or crash
+
 services:
   api:
+    <<: *hardening
     build: .
     image: credit-risk-api
     container_name: credit-risk-api
-    restart: unless-stopped        # comes back after a reboot or crash
     ports:
       - "127.0.0.1:8000:8000"      # localhost only: the public way in is Tailscale Funnel
     environment:
       ALLOWED_ORIGINS: "https://credit.dckennedy.co.za"
       SCORE_LIMIT_PER_MINUTE: "60"
-    read_only: true
-    tmpfs:
-      - /tmp
-    security_opt:
-      - no-new-privileges:true
+      MONITORING_DB: /data/monitoring.db
+    volumes:
+      - monitoring-data:/data
     mem_limit: 1g
     cpus: 1.0
+
+  # Daily scoring job: simulated applications for the Model health page (simulate.py).
+  monitor:
+    <<: *hardening
+    image: credit-risk-api
+    container_name: credit-risk-monitor
+    depends_on:
+      - api
+    command: ["python", "-m", "credit_risk.simulate", "--daemon"]
+    environment:
+      MONITORING_DB: /data/monitoring.db
+    volumes:
+      - monitoring-data:/data
+    healthcheck:
+      disable: true                # no web server in this container
+    mem_limit: 512m
+    cpus: 0.5
+
+volumes:
+  monitoring-data:

@@ -53,3 +53,9 @@ def test_report_has_chart_data(report, model):
     cutoff = report["cutoff"]
     assert cutoff["chosen"] in cutoff["thresholds"]
     assert len(cutoff["cost_test"]) == len(cutoff["thresholds"])
+
+
+def test_served_model_matches_reported_metrics(model, trained, applicants):
+    """The saved booster must hold exactly the early-stopped trees."""
+    best_round = trained[1]["training"]["best_round"]
+    assert model.booster.num_boosted_rounds() == best_round

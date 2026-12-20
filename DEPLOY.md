@@ -4,23 +4,31 @@ The demo has two parts:
 
 | Part | Where | What |
 |---|---|---|
-| Demo page | `https://credit.dckennedy.co.za` (Elitehost, static files) | The page in `src/credit_risk/static/index.html`, pointed at the API's public URL |
-| Scoring API | A home PC, in Docker, published with Tailscale Funnel | FastAPI + XGBoost model (`compose.yaml`) |
+| Demo and Model health pages | `https://credit.dckennedy.co.za` (Elitehost, static files) | `index.html` and `monitoring.html` from `src/credit_risk/static/`, pointed at the API's public URL |
+| Scoring API | A home PC, in Docker, published with Tailscale Funnel | FastAPI + XGBoost model (`compose.yaml`, service `api`) |
+| Daily scoring job | Same PC, second container | Simulated applications for monitoring (`compose.yaml`, service `monitor`) |
 
 Why not run the API on Elitehost? Its shared-hosting CPUs don't support the
 x86-64-v2 instruction set that current NumPy wheels require
 (`RuntimeError: NumPy was built with baseline optimizations: (X86_V2)`), so the model
 can't load there. Static files have no such limit.
 
-When the PC is offline, the page says so, shows a saved example result, and checks
-again every 30 seconds.
+When the PC is offline, the demo page says so, shows a saved example result, and checks
+again every 30 seconds. The Model health page shows the snapshot `make site` saved.
 
 ## 1. API on the PC (Docker)
 
 ```bash
-make up        # build the image and start it on 127.0.0.1:8000, restart: unless-stopped
+make up        # build the image, start the API on 127.0.0.1:8000 and the daily job
 curl localhost:8000/health
+curl -s localhost:8000/monitoring.json | head -c 300
 ```
+
+Both containers share the `monitoring-data` volume, which holds the score log
+(`/data/monitoring.db`). On first start the job back-fills 90 days of applications, then
+checks every hour and scores each new day once. `docker logs credit-risk-monitor` shows it.
+The volume survives rebuilds; `docker compose down -v` deletes it (the job then starts
+the 90-day story again).
 
 Docker must start on boot: `sudo systemctl enable docker`.
 `make logs` follows the logs; `make down` stops it.
@@ -60,5 +68,9 @@ In cPanel:
 
 ## Updating
 
-- Model or API change: `make train` (if retraining), then `make up`.
-- Page change: `make site`, then upload and extract over the old files.
+- New model: `make challenger`, `make review`, and if every check passes `make promote`;
+  then `make up` and `make site` (the site's charts and snapshot come from the live model).
+  The previous model is archived in `models/archive/<version>/`: copy it back to roll back.
+- API change: `make up`.
+- Page change: `make site` (with the API running, so the monitoring snapshot is fresh),
+  then upload and extract over the old files.

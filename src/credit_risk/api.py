@@ -7,6 +7,8 @@ The demo page can also be hosted elsewhere (credit.dckennedy.co.za) and call thi
 across origins: ALLOWED_ORIGINS lists the sites that may do that.
 """
 
+import json
+import logging
 import os
 import threading
 import time
@@ -25,9 +27,21 @@ from pydantic import BaseModel, Field
 from credit_risk import __version__
 from credit_risk.config import BILL_AMT, MODEL_DIR, MONTHS, PAY_AMT, PAY_STATUS
 from credit_risk.model import CreditRiskModel, grade
+from credit_risk.monitoring import (
+    DashboardCache,
+    ScoreLog,
+    build_dashboard,
+    load_reference,
+    score_log_from_env,
+)
+
+log = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).parent / "static"
 state: dict[str, CreditRiskModel] = {}
+# Score log for monitoring: on when MONITORING_DB is set (Docker), off otherwise.
+score_log: ScoreLog | None = score_log_from_env()
+dashboard_cache = DashboardCache(ttl_seconds=300)
 _load_lock = threading.Lock()
 
 
@@ -179,10 +193,16 @@ def score(applicant: Applicant, request: Request) -> ScoreResponse:
     model = get_model()
     frame = to_frame(applicant)
     pd_value = float(model.predict_pd(frame)[0])
+    decision = model.decision(pd_value)
+    if score_log is not None:
+        try:
+            score_log.append(frame, [pd_value], [decision], "demo", model.metadata.version)
+        except Exception:  # monitoring must never break scoring
+            log.exception("Could not log score")
     return ScoreResponse(
         probability_of_default=round(pd_value, 4),
         grade=grade(pd_value),
-        decision=model.decision(pd_value),
+        decision=decision,
         reasons=model.reason_codes(frame)[0],
         model_version=model.metadata.version,
     )
@@ -195,6 +215,27 @@ def report() -> FileResponse:
     if not path.exists():
         raise HTTPException(404, "No training report")
     return FileResponse(path, media_type="application/json")
+
+
+@app.get("/monitoring.json", include_in_schema=False)
+def monitoring() -> dict:
+    """Data for the Model health page: drift (PSI), approval rate, latest model review."""
+    model = get_model()
+    reference = load_reference(MODEL_DIR)
+    if score_log is None or reference is None:
+        raise HTTPException(404, "Monitoring is not enabled on this server")
+
+    def compute() -> dict:
+        review_path = Path(MODEL_DIR) / "review.json"
+        review = json.loads(review_path.read_text()) if review_path.exists() else None
+        meta = {
+            "version": model.metadata.version,
+            "threshold": model.metadata.threshold,
+            "metrics": model.metadata.metrics,
+        }
+        return build_dashboard(score_log, reference, meta, challenger=review)
+
+    return dashboard_cache.get(compute)
 
 
 # The demo UI, served from "/". Mounted last so API routes take precedence.

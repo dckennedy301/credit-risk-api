@@ -1,8 +1,10 @@
 """Train, compare against baselines, pick a cost-based cut-off, audit fairness, save.
 
 Usage:
-    python -m credit_risk.train               # real data (run `make data` first)
-    python -m credit_risk.train --synthetic   # fake data, for CI and smoke tests
+    python -m credit_risk.train                # real data (run `make data` first)
+    python -m credit_risk.train --challenger   # train a challenger into models/challenger
+    python -m credit_risk.train --unconstrained  # without the monotonic constraints
+    python -m credit_risk.train --synthetic    # fake data, for CI and smoke tests
 """
 
 import argparse
@@ -21,6 +23,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 from credit_risk.config import (
+    APPLICANT_COLUMNS,
     COST_FALSE_APPROVE,
     COST_FALSE_DECLINE,
     MLFLOW_TRACKING_URI,
@@ -33,6 +36,8 @@ from credit_risk.config import (
 from credit_risk.data import load, make_synthetic
 from credit_risk.features import FEATURES, build_features
 from credit_risk.model import CreditRiskModel, ModelMetadata
+from credit_risk.monitoring import REFERENCE_FILE, build_reference
+from credit_risk.simulate import HOLDOUT_FILE
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +52,20 @@ XGB_PARAMS = {
     "eval_metric": ["logloss", "auc"],
     "early_stopping_rounds": 50,
     "random_state": RANDOM_SEED,
+}
+
+# Business rules the model must respect. +1 means "can only raise risk", -1 "can only
+# lower it". Without them the model learns from the data that customers recorded as
+# "paid in full" default more often, which a lender could not defend. Added in the
+# 2026-12-19 champion/challenger review (see compare.py); the live model uses them.
+MONOTONE_CONSTRAINTS = {
+    "months_overdue_recent": 1,
+    "max_months_overdue": 1,
+    "n_months_late": 1,
+    "n_months_paid_full": -1,
+    "repayment_ratio_recent": -1,
+    "repayment_ratio_avg": -1,
+    "payment_to_limit_avg": -1,
 }
 
 
@@ -118,7 +137,8 @@ def fairness_report(test: pd.DataFrame, pd_values: np.ndarray, threshold: float)
     return report
 
 
-def train(df: pd.DataFrame, source: str) -> CreditRiskModel:
+def train(df: pd.DataFrame, source: str, monotone: bool = True):
+    """Returns (model, chart report, monitoring artefacts)."""
     tr, va, te = split(df)
     x_tr, x_va, x_te = (build_features(d) for d in (tr, va, te))
     y_tr, y_va, y_te = (d[TARGET].to_numpy() for d in (tr, va, te))
@@ -129,7 +149,8 @@ def train(df: pd.DataFrame, source: str) -> CreditRiskModel:
     logreg = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000)).fit(x_tr, y_tr)
     logreg_pd = logreg.predict_proba(x_te)[:, 1]
 
-    clf = xgb.XGBClassifier(**XGB_PARAMS).fit(
+    params = XGB_PARAMS | ({"monotone_constraints": MONOTONE_CONSTRAINTS} if monotone else {})
+    clf = xgb.XGBClassifier(**params).fit(
         x_tr, y_tr, eval_set=[(x_tr, y_tr), (x_va, y_va)], verbose=False
     )
     pd_valid = clf.predict_proba(x_va)[:, 1]
@@ -161,7 +182,7 @@ def train(df: pd.DataFrame, source: str) -> CreditRiskModel:
         feature_names=FEATURES,
         threshold=threshold,
         review_band=REVIEW_BAND,
-        trained_on=source,
+        trained_on=source + (" (monotonic constraints)" if monotone else ""),
         metrics=metrics,
         fairness=fairness,
     )
@@ -175,8 +196,18 @@ def train(df: pd.DataFrame, source: str) -> CreditRiskModel:
         pd_valid,
         len(va),
     )
-    _log_to_mlflow(metrics, fairness, calibration, source, report)
-    return CreditRiskModel(clf.get_booster(), meta), report
+    _log_to_mlflow(metrics, fairness, calibration, source, report, monotone)
+    artefacts = {
+        # Drift is measured against the validation sample: out-of-sample scores.
+        "reference": build_reference(va, pd_valid, threshold, REVIEW_BAND),
+        # Unseen customers for the simulated daily applications (see simulate.py).
+        "holdout": te[APPLICANT_COLUMNS + [TARGET]],
+    }
+    # Keep only the trees up to the best round: the booster otherwise also holds the
+    # rounds trained after it (before early stopping kicked in), and would serve
+    # slightly different scores from the ones every metric above was measured on.
+    booster = clf.get_booster()[: clf.best_iteration + 1]
+    return CreditRiskModel(booster, meta), report, artefacts
 
 
 def _roc_points(y, score, max_points: int = 120) -> list[list[float]]:
@@ -261,7 +292,7 @@ def build_report(
 
 
 def _log_to_mlflow(
-    metrics: dict, fairness: dict, calibration: list, source: str, report: dict
+    metrics: dict, fairness: dict, calibration: list, source: str, report: dict, monotone: bool
 ) -> None:
     try:
         import mlflow
@@ -272,11 +303,25 @@ def _log_to_mlflow(
     mlflow.set_experiment("credit-risk")
     with mlflow.start_run():
         params = {k: v for k, v in XGB_PARAMS.items()}
-        mlflow.log_params({**params, "data_source": source, "cost_ratio": COST_FALSE_APPROVE})
+        mlflow.log_params(
+            {
+                **params,
+                "data_source": source,
+                "cost_ratio": COST_FALSE_APPROVE,
+                "monotone_constraints": monotone,
+            }
+        )
         mlflow.log_metrics(metrics)
         mlflow.log_dict(fairness, "fairness.json")
         mlflow.log_dict({"bins": calibration}, "calibration.json")
         mlflow.log_dict(report, "report.json")
+
+
+def save_all(model: CreditRiskModel, report: dict, artefacts: dict, output: Path) -> None:
+    model.save(output)
+    (output / "report.json").write_text(json.dumps(report, separators=(",", ":")))
+    (output / REFERENCE_FILE).write_text(json.dumps(artefacts["reference"]))
+    artefacts["holdout"].to_csv(output / HOLDOUT_FILE, index=False)
 
 
 def main() -> None:
@@ -284,15 +329,21 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--synthetic", action="store_true", help="train on generated data")
     parser.add_argument("--data", type=Path, default=PROCESSED_DATA)
-    parser.add_argument("--output", type=Path, default=MODEL_DIR)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument(
+        "--challenger", action="store_true", help="save to models/challenger for review"
+    )
+    parser.add_argument(
+        "--unconstrained", action="store_true", help="train without monotonic constraints"
+    )
     args = parser.parse_args()
+    output = args.output or (MODEL_DIR / "challenger" if args.challenger else MODEL_DIR)
 
     df, source = (make_synthetic(), "synthetic") if args.synthetic else (load(args.data), "uci")
     log.info("Training on %s: %d applicants", source, len(df))
-    model, report = train(df, source)
-    model.save(args.output)
-    (args.output / "report.json").write_text(json.dumps(report, separators=(",", ":")))
-    log.info("Saved model %s to %s", model.metadata.version, args.output)
+    model, report, artefacts = train(df, source, monotone=not args.unconstrained)
+    save_all(model, report, artefacts, output)
+    log.info("Saved model %s to %s", model.metadata.version, output)
     print(
         json.dumps(
             {"metrics": model.metadata.metrics, "fairness": model.metadata.fairness}, indent=2

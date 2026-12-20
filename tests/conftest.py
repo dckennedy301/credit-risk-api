@@ -1,5 +1,3 @@
-import json
-
 import pytest
 
 from credit_risk import train as train_module
@@ -29,8 +27,15 @@ def report(trained):
 
 
 @pytest.fixture(scope="session")
-def model_dir(model, report, tmp_path_factory):
+def model_dir(trained, tmp_path_factory):
     path = tmp_path_factory.mktemp("model")
-    model.save(path)
-    (path / "report.json").write_text(json.dumps(report))
+    train_module.save_all(*trained, path)
+    return path
+
+
+@pytest.fixture(scope="session")
+def challenger_dir(applicants, model_dir):
+    """An unconstrained challenger saved where compare.py looks for it."""
+    path = model_dir / "challenger"
+    train_module.save_all(*train_module.train(applicants, "synthetic-test", monotone=False), path)
     return path

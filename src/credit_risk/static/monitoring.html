@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Model health | Credit Risk Scoring | Dylan Kennedy</title>
+  <meta name="description" content="Production monitoring for a live credit-risk model: population stability (PSI), approval rate, drift by feature and the latest champion vs challenger review." />
+  <!-- Where the scoring API lives. Empty = same server as this page. `make site` sets it for the static copy. -->
+  <meta name="api-base" content="" />
+  <link rel="icon" type="image/x-icon" href="favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+  <link rel="stylesheet" href="base.css" />
+  <style>
+    .nav a[aria-current="page"] { color: var(--text); }
+    .status.snapshot { color: var(--muted); }
+    .status.snapshot .dot { background: var(--faint); }
+
+    /* Overall health banner */
+    .banner { display: flex; gap: 16px; align-items: flex-start; padding: 18px 20px; border-radius: var(--radius); border: 1px solid; margin-top: 26px; }
+    .banner.green { background: var(--good-lt); border-color: var(--good-bd); }
+    .banner.amber { background: var(--warn-lt); border-color: var(--warn-bd); }
+    .banner.red { background: var(--bad-lt); border-color: var(--bad-bd); }
+    .banner.insufficient { background: var(--bg); border-color: var(--border); }
+    .banner .icon { width: 26px; height: 26px; margin-top: 1px; }
+    .banner.green .icon, .banner.green h2 { color: var(--good); }
+    .banner.amber .icon, .banner.amber h2 { color: var(--warn); }
+    .banner.red .icon, .banner.red h2 { color: var(--bad); }
+    .banner h2 { font-size: 1.15rem; }
+    .banner p { font-size: .9rem; color: #374151; margin-top: 4px; max-width: 860px; }
+    .banner .action { margin-top: 8px; font-size: .86rem; color: #374151; }
+    .banner .action b { color: var(--text); }
+
+    .chip { display: inline-flex; align-items: center; gap: 5px; font-size: .72rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+    .chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+    .chip.green { color: var(--good); background: var(--good-lt); border-color: var(--good-bd); }
+    .chip.amber { color: var(--warn); background: var(--warn-lt); border-color: var(--warn-bd); }
+    .chip.red { color: var(--bad); background: var(--bad-lt); border-color: var(--bad-bd); }
+    .chip.insufficient { color: var(--muted); background: var(--surface-2); border-color: var(--border); }
+
+    .charts.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    @media (max-width: 1000px) { .charts.three { grid-template-columns: 1fr; } }
+    .chart-card.wide { grid-column: 1 / -1; }
+    .chart-card .cap { min-height: 0; }
+
+    /* Feature drift table */
+    .drift { padding: 8px 0 4px; }
+    .drift-row { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 2fr) 56px 136px; gap: 14px; align-items: center; padding: 10px 20px; border-top: 1px solid var(--border); width: 100%; background: none; border-left: 0; border-right: 0; border-bottom: 0; text-align: left; color: inherit; }
+    .drift-row:first-child { border-top: 0; }
+    button.drift-row:hover { background: var(--surface); }
+    button.drift-row[aria-expanded="true"] { background: var(--accent-lt); }
+    .drift-head { font-size: .72rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; padding-top: 6px; padding-bottom: 6px; }
+    .drift-name { font-size: .88rem; font-weight: 600; }
+    .drift-name small { display: block; font-weight: 400; color: var(--muted); font-size: .74rem; }
+    .drift-track { position: relative; height: 10px; border-radius: 999px; background: var(--surface-2); overflow: hidden; }
+    .drift-bar { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; background: var(--series-model); }
+    .drift-tick { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--bg); }
+    .drift-psi { font-variant-numeric: tabular-nums; font-size: .86rem; font-weight: 600; text-align: right; }
+    .drift-detail { padding: 6px 20px 18px; border-top: 1px solid var(--border); background: var(--surface); }
+    .drift-detail .legend { margin-top: 8px; }
+    .legend i.box { width: 12px; height: 10px; border: 0; border-radius: 3px; }
+    @media (max-width: 640px) {
+      .drift-row { grid-template-columns: minmax(0, 1fr) 44px 124px; gap: 10px; padding: 10px 14px; }
+      .drift-track { display: none; }
+      .drift-head span:nth-child(2) { display: none; }
+    }
+
+    /* Review */
+    .review { padding: 20px; }
+    .review-grid { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); gap: 26px; }
+    @media (max-width: 900px) { .review-grid { grid-template-columns: 1fr; } }
+    .compare { width: 100%; border-collapse: collapse; font-size: .86rem; font-variant-numeric: tabular-nums; }
+    .compare th, .compare td { padding: 8px 6px; border-bottom: 1px solid var(--border); text-align: right; }
+    .compare th:first-child, .compare td:first-child { text-align: left; }
+    .compare th { font-size: .74rem; color: var(--muted); font-weight: 600; }
+    .compare td.better { color: var(--good); font-weight: 600; }
+    .checks { list-style: none; }
+    .checks li { display: flex; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: .86rem; }
+    .checks li:last-child { border-bottom: 0; }
+    .checks .icon { width: 18px; height: 18px; margin-top: 2px; }
+    .checks .pass { color: var(--good); } .checks .fail { color: var(--bad); }
+    .checks small { display: block; color: var(--muted); font-size: .78rem; }
+    .verdict-line { margin-top: 14px; padding: 12px 14px; border-radius: 10px; font-size: .88rem; background: var(--good-lt); border: 1px solid var(--good-bd); color: #065f46; }
+    .verdict-line.keep { background: var(--surface-2); border-color: var(--border); color: #374151; }
+
+    .explain { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+    @media (max-width: 900px) { .explain { grid-template-columns: 1fr; } }
+    .explain .card { padding: 18px; font-size: .86rem; color: #374151; }
+    .explain h3 { font-size: .95rem; margin-bottom: 6px; color: var(--text); }
+    .explain ul { padding-left: 18px; margin-top: 6px; }
+    .explain li { margin-top: 3px; }
+    .loading { color: var(--muted); padding: 30px 0; }
+    .muted { color: var(--muted); font-size: .84rem; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap">
+      <a class="brand" href="https://dckennedy.co.za" title="Dylan Kennedy, portfolio">
+        <img src="logo.png" alt="" /> Dylan Kennedy
+      </a>
+      <nav class="nav" aria-label="Page">
+        <a href="./">Live demo</a>
+        <a href="monitoring.html" aria-current="page" class="hide-sm">Model health</a>
+        <a href="https://github.com/dckennedy301/credit-risk-api" target="_blank" rel="noopener">GitHub</a>
+        <span class="status" id="status" role="status"><span class="dot"></span><span id="status-text">Loading…</span></span>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="wrap">
+      <div class="hero">
+        <p class="eyebrow">Machine learning · production monitoring</p>
+        <h1>Is the model still fit for purpose?</h1>
+        <p class="lede">A credit model is built on one population of customers and then used on the next. This page checks every day whether today's applicants still look like the ones the model learned from, using the population stability index (PSI) that credit-risk teams report to their committees.</p>
+        <div class="notice" id="snapshot-note" role="status">
+          <span class="dot" aria-hidden="true"></span>
+          <div><strong>The model server is offline right now.</strong> You are seeing a saved snapshot from <span id="snapshot-date"></span>. The live view returns automatically when the server is back.</div>
+        </div>
+        <div id="banner" class="banner insufficient"><div class="loading">Loading the latest monitoring data…</div></div>
+        <div class="stats" id="stats"></div>
+      </div>
+
+      <section aria-labelledby="trend-title">
+        <div class="section-head">
+          <h2 id="trend-title">The last 90 days</h2>
+          <p class="section-sub">Each day a batch of simulated applicants is scored by the live model (see <a href="#how">how this works</a>). Stability is measured on a rolling 7-day window. Hover or tap a chart for exact values.</p>
+        </div>
+        <div class="charts">
+          <div class="card chart-card wide">
+            <h3>Score stability (PSI)</h3>
+            <p class="cap" id="cap-psi"></p>
+            <div class="legend"><span><i style="border-color:var(--series-model)"></i>Score PSI, rolling 7 days</span><span><i class="box" style="background:#d1fae5"></i>Stable (&lt; 0.10)</span><span><i class="box" style="background:#fef3c7"></i>Investigate (0.10–0.25)</span><span><i class="box" style="background:#fee2e2"></i>Significant shift (&gt; 0.25)</span></div>
+            <div class="chart" id="chart-psi"></div>
+            <details><summary>Show the data</summary><div class="table-scroll" id="table-psi"></div></details>
+          </div>
+          <div class="card chart-card">
+            <h3>Approval rate</h3>
+            <p class="cap" id="cap-approval"></p>
+            <div class="legend"><span><i style="border-color:var(--series-model)"></i>Share approved automatically, per day</span><span><i class="dash" style="border-color:var(--series-context)"></i>Reference</span></div>
+            <div class="chart" id="chart-approval"></div>
+          </div>
+          <div class="card chart-card">
+            <h3>Average predicted risk</h3>
+            <p class="cap" id="cap-pd"></p>
+            <div class="legend"><span><i style="border-color:var(--series-model)"></i>Mean probability of default, per day</span><span><i class="dash" style="border-color:var(--series-context)"></i>Reference</span></div>
+            <div class="chart" id="chart-pd"></div>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="drift-title">
+        <div class="section-head">
+          <h2 id="drift-title">What is drifting?</h2>
+          <p class="section-sub" id="drift-sub">PSI for the score and each of the model's 13 inputs, this week against the reference sample. Select a row to compare the two distributions.</p>
+        </div>
+        <div class="card drift" id="drift"></div>
+      </section>
+
+      <section aria-labelledby="review-title">
+        <div class="section-head">
+          <h2 id="review-title">Latest model review</h2>
+          <p class="section-sub">Before a new model goes live it is compared with the current one (the champion) on the same unseen customers, and promoted only if it passes every check.</p>
+        </div>
+        <div class="card review" id="review"><p class="muted">No model review has been run yet.</p></div>
+      </section>
+
+      <section id="how" aria-labelledby="how-title">
+        <div class="section-head"><h2 id="how-title">How this works</h2></div>
+        <div class="explain">
+          <div class="card">
+            <h3>Where the applicants come from</h3>
+            A demo gets too few visitors to monitor, so a scheduled job plays the part of a lender's daily applications: about 200 a day, drawn from 6,000 real customers the model never saw in training. Their mix follows a planned 120-day economic cycle (stable, then rising arrears and credit use, then recovery), so there is real drift to detect. Scores from visitors to the <a href="./">live demo</a> are logged too, but kept out of these charts.
+          </div>
+          <div class="card">
+            <h3>Reading PSI</h3>
+            PSI compares how applicants are spread across score bands (or values of an input) with the reference sample the model was validated on.
+            <ul>
+              <li><b>Below 0.10:</b> stable, no action.</li>
+              <li><b>0.10 to 0.25:</b> a moderate shift, investigate.</li>
+              <li><b>Above 0.25:</b> a significant shift. The model may no longer be reliable for this population.</li>
+            </ul>
+          </div>
+          <div class="card">
+            <h3>What happens when it turns red</h3>
+            Drift on its own does not mean the model is wrong: it means the population has changed. The response is to:
+            <ul>
+              <li>find which inputs moved (the table above);</li>
+              <li>check the approval strategy and cut-off against the bank's risk appetite;</li>
+              <li>once outcomes arrive, back-test whether the model still ranks risk well, then recalibrate or retrain a challenger.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <div>Built by <strong><a href="https://dckennedy.co.za">Dylan Kennedy</a></strong> · <a href="https://github.com/dckennedy301/credit-risk-api" target="_blank" rel="noopener">Code on GitHub</a> · <a href="./">Live demo</a></div>
+      <div id="footer-info">Data: <a href="https://doi.org/10.24432/C55S3H" target="_blank" rel="noopener">Default of Credit Card Clients</a>, UCI Machine Learning Repository (CC BY 4.0)</div>
+    </div>
+  </footer>
+
+  <script src="charts.js"></script>
+  <script>
+    const API = document.querySelector('meta[name="api-base"]').content.replace(/\/?$/, "/").replace(/^\/$/, "");
+    const $ = (id) => document.getElementById(id);
+    const pct = (x, d = 1) => (x == null ? "–" : (100 * x).toFixed(d) + "%");
+    const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+    const { lineChart, table, el, css } = window.Charts;
+    const fmtDay = (iso, opts = { day: "numeric", month: "short" }) => new Date(iso + "T00:00:00Z").toLocaleDateString("en-GB", { ...opts, timeZone: "UTC" });
+    const LABEL = { green: "Stable", amber: "Investigate", red: "Significant shift", insufficient: "Not enough data" };
+    const svgIcon = (p) => `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
+    const ICON = {
+      green: svgIcon('<circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/>'),
+      amber: svgIcon('<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/>'),
+      red: svgIcon('<circle cx="12" cy="12" r="10"/><path d="M12 7v6M12 17h.01"/>'),
+      insufficient: svgIcon('<circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/>'),
+      pass: svgIcon('<circle cx="12" cy="12" r="10"/><path d="m8 12 3 3 5-6"/>'),
+      fail: svgIcon('<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/>'),
+    };
+
+    function renderBanner(D) {
+      const score = D.variables[0];
+      const drivers = D.variables.slice(1).filter((v) => v.status === "red").map((v) => v.label.toLowerCase());
+      const watch = D.variables.slice(1).filter((v) => v.status === "amber").map((v) => v.label.toLowerCase());
+      const list = (a) => a.length <= 2 ? a.join(" and ") : a.slice(0, -1).join(", ") + " and " + a.at(-1);
+      const text = {
+        green: ["Stable: the model is seeing the population it was built for",
+          `Score PSI this week is <b>${score?.psi.toFixed(2)}</b>, well inside the stable range. No action needed.`, ""],
+        amber: ["Investigate: the applicant mix is starting to shift",
+          `Score PSI this week is <b>${score?.psi.toFixed(2)}</b>.${watch.length ? ` The biggest movers are ${list(watch.slice(0, 3))}.` : ""}`,
+          "<b>Suggested action:</b> watch the trend daily and check the inputs that are moving before it reaches the red zone."],
+        red: ["Significant shift: today's applicants no longer look like the training population",
+          `Score PSI this week is <b>${score?.psi.toFixed(2)}</b>, above the 0.25 action level.${drivers.length ? ` It is driven by ${list(drivers.slice(0, 4))}.` : ""} The approval rate has fallen to ${pct(D.latest_window.approval_rate, 0)} against ${pct(D.reference.approval_rate, 0)} in the reference sample.`,
+          "<b>Suggested action:</b> review the approval strategy and cut-off with the credit committee, and back-test the model on recent outcomes before relying on it; retrain a challenger if its ranking has degraded."],
+        insufficient: ["Not enough data yet", "Monitoring needs at least a week of applications.", ""],
+      }[D.status];
+      $("banner").className = "banner " + D.status;
+      $("banner").innerHTML = `${ICON[D.status]}<div><h2>${text[0]}</h2><p>${text[1]}</p>${text[2] ? `<p class="action">${text[2]}</p>` : ""}</div>`;
+    }
+
+    function renderStats(D) {
+      const w = D.latest_window;
+      const tiles = [
+        [D.variables[0] ? D.variables[0].psi.toFixed(2) : "–", `Score PSI, last 7 days <span class="chip ${D.status}">${LABEL[D.status]}</span>`],
+        [pct(w.approval_rate, 0), `Approved automatically this week (reference ${pct(D.reference.approval_rate, 0)})`],
+        [w.n.toLocaleString("en"), `Applications scored this week, ${D.totals.simulated.toLocaleString("en")} in 90 days`],
+        [D.totals.demo.toLocaleString("en"), "Scores from real visitors to the live demo, logged separately"],
+      ];
+      $("stats").innerHTML = tiles.map(([n, l]) => `<div class="stat"><div class="stat-num">${n}</div><div class="stat-label">${l}</div></div>`).join("");
+    }
+
+    function renderTrends(D) {
+      const days = D.daily, n = days.length;
+      const xfmt = (i) => fmtDay(days[Math.min(Math.max(Math.round(i), 0), n - 1)].day);
+      const ticks = [0, 15, 30, 45, 60, 75, n - 1];
+      const psiPts = days.map((d, i) => [i, d.score_psi]).filter(([, v]) => v != null);
+      const maxPsi = Math.max(0.35, ...psiPts.map(([, v]) => v));
+      const yMax = Math.ceil(maxPsi * 10) / 10;
+      const peak = psiPts.reduce((b, p) => (p[1] > b[1] ? p : b), psiPts[0]);
+      const firstAmber = psiPts.find(([, v]) => v >= D.thresholds.amber);
+      const firstRed = psiPts.find(([, v]) => v >= D.thresholds.red);
+      $("cap-psi").innerHTML = firstRed
+        ? `Stable for weeks, then the applicant mix shifts: PSI crossed the <strong>investigate</strong> line on ${xfmt(firstAmber[0])} and the <strong>action</strong> line on ${xfmt(firstRed[0])}, peaking at ${peak[1].toFixed(2)}.`
+        : firstAmber ? `PSI crossed the investigate line on ${xfmt(firstAmber[0])}; the highest value in this period is ${peak[1].toFixed(2)}.`
+        : `PSI has stayed in the stable range for the whole period (highest ${peak[1].toFixed(2)}).`;
+      const dayTip = (i, extra) => `<b>${fmtDay(days[i].day, { weekday: "short", day: "numeric", month: "short" })}</b><br>${extra}`;
+      lineChart($("chart-psi"), {
+        label: "Score PSI over the last 90 days, with stable, investigate and significant-shift zones",
+        x: { domain: [0, n - 1], ticks, fmt: xfmt, title: "Day" },
+        y: { domain: [0, yMax], fmt: (v) => v.toFixed(2), title: "PSI" },
+        bands: [
+          { from: 0, to: D.thresholds.amber, fill: "#ecfdf5" },
+          { from: D.thresholds.amber, to: D.thresholds.red, fill: "#fffbeb" },
+          { from: D.thresholds.red, to: yMax, fill: "#fef2f2" },
+        ],
+        series: [{ color: "--series-model", points: psiPts }],
+        marks: firstRed ? [{ x: firstRed[0], y: firstRed[1], label: "Action level crossed", anchor: "end", dx: -8, dy: -8 }] : [],
+        tooltip: (i) => { const [x, v] = psiPts[i]; return dayTip(x, `Score PSI ${v.toFixed(3)} · ${LABEL[v >= D.thresholds.red ? "red" : v >= D.thresholds.amber ? "amber" : "green"]}`); },
+      });
+      table("table-psi", ["Day", "Applications", "Approved", "Mean PD", "Score PSI (7 days)"],
+        days.slice().reverse().map((d) => [fmtDay(d.day), d.n, pct(d.approval_rate, 0), pct(d.mean_pd), d.score_psi == null ? "–" : d.score_psi.toFixed(3)]));
+
+      const ap = days.map((d, i) => [i, d.approval_rate]).filter(([, v]) => v != null);
+      $("cap-approval").innerHTML = `This week <strong>${pct(D.latest_window.approval_rate, 0)}</strong> of applicants were approved automatically, against <strong>${pct(D.reference.approval_rate, 0)}</strong> in the reference sample. The rest go to manual review or are declined.`;
+      lineChart($("chart-approval"), {
+        label: "Daily approval rate",
+        x: { domain: [0, n - 1], ticks: [0, 30, 60, n - 1], fmt: xfmt, title: "Day" },
+        y: { domain: [0, 0.6], ticks: [0, .1, .2, .3, .4, .5, .6], fmt: (v) => pct(v, 0), title: "Approved" },
+        refs: [{ hline: D.reference.approval_rate, label: "Reference" }],
+        series: [{ color: "--series-model", points: ap }],
+        tooltip: (i) => dayTip(ap[i][0], `Approved ${pct(ap[i][1])} of ${days[ap[i][0]].n} applicants`),
+      });
+
+      const mp = days.map((d, i) => [i, d.mean_pd]).filter(([, v]) => v != null);
+      const pdMax = Math.ceil(Math.max(0.4, ...mp.map(([, v]) => v)) * 10) / 10;
+      $("cap-pd").innerHTML = `The average applicant's predicted chance of default this week is <strong>${pct(D.latest_window.mean_pd)}</strong>, against <strong>${pct(D.reference.mean_pd)}</strong> in the reference sample.`;
+      lineChart($("chart-pd"), {
+        label: "Daily average probability of default",
+        x: { domain: [0, n - 1], ticks: [0, 30, 60, n - 1], fmt: xfmt, title: "Day" },
+        y: { domain: [0, pdMax], fmt: (v) => pct(v, 0), title: "Mean PD" },
+        refs: [{ hline: D.reference.mean_pd, label: "Reference" }],
+        series: [{ color: "--series-model", points: mp }],
+        tooltip: (i) => dayTip(mp[i][0], `Mean probability of default ${pct(mp[i][1])}`),
+      });
+    }
+
+    // Reference vs this week, per bin, as grouped bars with a hover tooltip.
+    function barChart(container, v) {
+      container.innerHTML = "";
+      const labels = v.labels || v.expected.map((_, i) => `Band ${i + 1}`), k = labels.length;
+      const W = Math.max(container.clientWidth, 280), H = 210, m = { t: 12, r: 8, b: 44, l: 40 };
+      const iw = W - m.l - m.r, ih = H - m.t - m.b;
+      const yMax = Math.ceil(Math.max(...v.expected, ...v.actual) * 10 + 0.5) / 10;
+      const sy = (x) => m.t + ih - (x / yMax) * ih;
+      const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Distribution of ${v.label}: reference sample versus this week` }, container);
+      const muted = css("--muted");
+      for (let t = 0; t <= yMax + 1e-9; t += yMax > 0.5 ? 0.2 : 0.1) {
+        el("line", { x1: m.l, x2: m.l + iw, y1: sy(t), y2: sy(t), stroke: css("--grid") }, svg);
+        el("text", { x: m.l - 6, y: sy(t) + 4, "text-anchor": "end", "font-size": 10.5, fill: muted }, svg).textContent = pct(t, 0);
+      }
+      const band = iw / k, bw = Math.max(Math.min((band - 6) / 2, 26), 3);
+      const tip = document.createElement("div"); tip.className = "tip"; container.appendChild(tip);
+      labels.forEach((lab, i) => {
+        const cx = m.l + band * i + band / 2;
+        [[v.expected[i], css("--series-context"), -1], [v.actual[i], css("--series-model"), 1]].forEach(([val, color, side]) => {
+          const x = side < 0 ? cx - bw - 1 : cx + 1, y = sy(val), h = Math.max(m.t + ih - y, 0);
+          el("path", { d: `M${x},${m.t + ih}V${y + Math.min(3, h)}q0,-3 3,-3h${bw - 6}q3,0 3,3V${m.t + ih}Z`, fill: color }, svg);
+        });
+        if (k <= 11 && (W > 480 || i % 2 === 0)) el("text", { x: cx, y: m.t + ih + 16, "text-anchor": "middle", "font-size": 10, fill: muted }, svg).textContent = lab;
+        const hit = el("rect", { x: m.l + band * i, y: m.t, width: band, height: ih, fill: "transparent" }, svg);
+        const show = () => {
+          tip.innerHTML = `<b>${esc(lab)}</b><br>Reference ${pct(v.expected[i])} · This week ${pct(v.actual[i])}`;
+          const box = svg.getBoundingClientRect();
+          tip.style.left = `${Math.min(Math.max((cx / W) * box.width, 90), box.width - 90)}px`;
+          tip.style.top = `${(sy(Math.max(v.expected[i], v.actual[i])) / H) * box.height}px`;
+          tip.classList.add("show");
+        };
+        hit.addEventListener("pointerenter", show); hit.addEventListener("pointerdown", show);
+        hit.addEventListener("pointerleave", () => tip.classList.remove("show"));
+      });
+      el("line", { x1: m.l, x2: m.l + iw, y1: m.t + ih, y2: m.t + ih, stroke: css("--border-strong") }, svg);
+      el("text", { x: m.l + iw / 2, y: H - 4, "text-anchor": "middle", "font-size": 11, fill: muted }, svg).textContent = v.name === "score" ? "Probability of default band" : "Value band";
+    }
+
+    function renderDrift(D) {
+      if (!D.variables.length) { $("drift").innerHTML = `<p class="muted" style="padding:16px 20px">Not enough data this week.</p>`; return; }
+      const scaleMax = Math.max(0.5, ...D.variables.map((v) => v.psi));
+      const tick = (x) => `<span class="drift-tick" style="left:${(100 * x) / scaleMax}%"></span>`;
+      const rows = D.variables.map((v, i) => `
+        <button type="button" class="drift-row" aria-expanded="false" aria-controls="detail-${i}" data-i="${i}">
+          <span class="drift-name">${esc(v.label)}${v.name === "score" ? "<small>The model's output: the best single summary of drift</small>" : ""}</span>
+          <span class="drift-track" aria-hidden="true"><span class="drift-bar" style="width:${(100 * v.psi) / scaleMax}%;background:${v.status === "red" ? "var(--bad)" : v.status === "amber" ? "#d97706" : "var(--good)"}"></span>${tick(D.thresholds.amber)}${tick(D.thresholds.red)}</span>
+          <span class="drift-psi">${v.psi.toFixed(2)}</span>
+          <span><span class="chip ${v.status}">${LABEL[v.status]}</span></span>
+        </button>
+        <div class="drift-detail" id="detail-${i}" hidden>
+          <div class="legend"><span><i class="box" style="background:var(--series-context)"></i>Reference sample</span><span><i class="box" style="background:var(--series-model)"></i>This week</span></div>
+          <div class="chart"></div>
+        </div>`).join("");
+      $("drift").innerHTML = `<div class="drift-row drift-head" aria-hidden="true"><span>Variable</span><span>PSI (ticks at 0.10 and 0.25)</span><span style="text-align:right">PSI</span><span>Status</span></div>${rows}`;
+      $("drift").querySelectorAll("button.drift-row").forEach((b) => b.addEventListener("click", () => {
+        const open = b.getAttribute("aria-expanded") === "true";
+        b.setAttribute("aria-expanded", String(!open));
+        const detail = $(b.getAttribute("aria-controls"));
+        detail.hidden = open;
+        if (!open) barChart(detail.querySelector(".chart"), D.variables[+b.dataset.i]);
+      }));
+      const reds = D.variables.filter((v) => v.status === "red").length, ambers = D.variables.filter((v) => v.status === "amber").length;
+      $("drift-sub").innerHTML = `PSI for the score and each of the model's 13 inputs, ${fmtDay(D.latest_window.from)} to ${fmtDay(D.latest_window.to)} (${D.latest_window.n.toLocaleString("en")} applications) against the reference sample. <strong>${reds}</strong> red, <strong>${ambers}</strong> amber. Select a row to compare the two distributions.`;
+    }
+
+    function renderReview(R) {
+      if (!R) return;
+      const a = R.champion, b = R.challenger;
+      const worst = (x) => Math.max(...Object.values(x.risk_rises_when_paying_more));
+      const rows = [
+        ["Test AUC (higher is better)", a.auc.toFixed(3), b.auc.toFixed(3), b.auc > a.auc],
+        ["Brier score (lower is better)", a.brier.toFixed(4), b.brier.toFixed(4), b.brier < a.brier],
+        ["Expected cost per applicant", a.expected_cost.toFixed(3), b.expected_cost.toFixed(3), b.expected_cost < a.expected_cost],
+        ["Approval rate at the cut-off", pct(a.approval_rate), pct(b.approval_rate), null],
+        ["Default rate among approved", pct(a.default_rate_if_approved), pct(b.default_rate_if_approved), null],
+        ["Cut-off (chance of default)", pct(a.threshold, 0), pct(b.threshold, 0), null],
+        ["Fairness ratio, sex / age", `${a.fairness_ratio_sex.toFixed(2)} / ${a.fairness_ratio_age.toFixed(2)}`, `${b.fairness_ratio_sex.toFixed(2)} / ${b.fairness_ratio_age.toFixed(2)}`, Math.min(b.fairness_ratio_sex, b.fairness_ratio_age) > Math.min(a.fairness_ratio_sex, a.fairness_ratio_age)],
+        ["Applicants whose risk rises if they pay more", pct(worst(a)), pct(worst(b)), worst(b) < worst(a)],
+      ];
+      const promoted = R.promoted, passed = R.passed;
+      const names = promoted ? ["Previous model", "Live model (promoted)"] : ["Live model (champion)", "Challenger"];
+      $("review").innerHTML = `
+        <div class="review-grid">
+          <div>
+            <h3 style="font-size:.95rem;margin-bottom:4px">Monotonic constraints: paying more must never raise risk</h3>
+            <p class="muted" style="margin-bottom:10px">The original model learned a quirk of the data: customers recorded as "paid in full" default more often. For ${pct(worst(a), 0)} of applicants, one more month paid in full would have <em>raised</em> their score. The challenger is trained with constraints that forbid this.</p>
+            <table class="compare"><thead><tr><th></th><th>${names[0]}</th><th>${names[1]}</th></tr></thead>
+              <tbody>${rows.map(([l, x, y, better]) => `<tr><td>${l}</td><td>${x}</td><td class="${better ? "better" : ""}">${y}</td></tr>`).join("")}</tbody></table>
+          </div>
+          <div>
+            <h3 style="font-size:.95rem;margin-bottom:4px">Promotion checks</h3>
+            <ul class="checks">${R.checks.map((c) => `<li><span class="${c.passed ? "pass" : "fail"}">${c.passed ? ICON.pass : ICON.fail}</span><div>${esc(c.name)}<small>${esc(c.detail)}</small></div></li>`).join("")}</ul>
+            <div class="verdict-line ${passed ? "" : "keep"}">${promoted ? `<b>Promoted</b> on ${fmtDay(R.reviewed_at.slice(0, 10), { day: "numeric", month: "long", year: "numeric" })}: model ${esc(b.version)} is now live.` : passed ? "<b>Passed every check</b>: ready to promote." : "<b>Champion kept</b>: the challenger failed at least one check."}</div>
+          </div>
+        </div>`;
+    }
+
+    function render(D, snapshot) {
+      renderBanner(D); renderStats(D); renderTrends(D); renderDrift(D); renderReview(D.challenger);
+      $("footer-info").innerHTML = `Model <strong>${esc(D.model.version)}</strong> · updated ${new Date(D.generated_at).toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })} · Data: <a href="https://doi.org/10.24432/C55S3H" target="_blank" rel="noopener">UCI Default of Credit Card Clients</a> (CC BY 4.0)`;
+      $("status").className = "status " + (snapshot ? "snapshot" : "online");
+      $("status-text").textContent = snapshot ? "Saved snapshot" : "Live data";
+      $("snapshot-note").classList.toggle("show", snapshot);
+      if (snapshot) $("snapshot-date").textContent = fmtDay(D.today, { day: "numeric", month: "long", year: "numeric" });
+    }
+
+    async function getJson(url, ms = 8000) {
+      const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), ms);
+      try { const r = await fetch(url, { signal: ctrl.signal }); if (!r.ok) throw new Error(r.status); return await r.json(); } finally { clearTimeout(t); }
+    }
+    // Live data from the API; if the server is offline, a snapshot saved next to this page.
+    (async () => {
+      try { render(await getJson(API + "monitoring.json"), false); return; } catch {}
+      try { render(await getJson("monitoring-snapshot.json"), true); } catch {
+        $("banner").innerHTML = `<div><h2>Monitoring data is unavailable</h2><p>The model server is offline and no snapshot was found. The code and method are on <a href="https://github.com/dckennedy301/credit-risk-api" target="_blank" rel="noopener">GitHub</a>.</p></div>`;
+        $("status").className = "status offline"; $("status-text").textContent = "Offline";
+      }
+    })();
+  </script>
+</body>
+</html>
